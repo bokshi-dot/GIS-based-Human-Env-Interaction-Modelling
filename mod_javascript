@@ -1,0 +1,345 @@
+// ----------------------------------
+// 🔹 LOAD DATA
+// ----------------------------------
+var dem = ee.Image('projects/wbcorrmodelling/assets/dem');
+var dd  = ee.Image('projects/wbcorrmodelling/assets/dd');
+var pd  = ee.Image('projects/wbcorrmodelling/assets/pd');
+var hnd = ee.Image('projects/wbcorrmodelling/assets/hnd');
+var twi = ee.Image('projects/wbcorrmodelling/assets/twi');
+var mxe = ee.Image('projects/wbcorrmodelling/assets/mxe');
+
+var sd  = ee.Image('projects/wbcorrmodelling/assets/sd').rename('sd');
+
+// ----------------------------------
+// 🔹 PREP
+// ----------------------------------
+function prepare(imgX, name) {
+  imgX = imgX.rename(name);
+  var mask = imgX.mask().and(sd.mask());
+  return imgX.updateMask(mask)
+             .addBands(sd.updateMask(mask));
+}
+
+// ----------------------------------
+// 🔹 FORMAT
+// ----------------------------------
+function fmt(x){
+  return ee.Number(x).format('%.3f');
+}
+
+// ----------------------------------
+// 🔹 R²
+// ----------------------------------
+function computeR2(fc, yProp, yhatProp) {
+
+  var meanY = ee.Number(fc.reduceColumns({
+    reducer: ee.Reducer.mean(),
+    selectors: [yProp]
+  }).get('mean'));
+
+  var withErr = fc.map(function(f) {
+    var y = ee.Number(f.get(yProp));
+    var yhat = ee.Number(f.get(yhatProp));
+    return f.set({
+      sqResidual: y.subtract(yhat).pow(2),
+      sqTotal: y.subtract(meanY).pow(2)
+    });
+  });
+
+  var ssRes = ee.Number(withErr.reduceColumns({
+    reducer: ee.Reducer.sum(),
+    selectors: ['sqResidual']
+  }).get('sum'));
+
+  var ssTot = ee.Number(withErr.reduceColumns({
+    reducer: ee.Reducer.sum(),
+    selectors: ['sqTotal']
+  }).get('sum'));
+
+  return ee.Number(1).subtract(ssRes.divide(ssTot));
+}
+
+// ----------------------------------
+// 🔹 POLY
+// ----------------------------------
+function polyR2(fc, xName, degree) {
+
+  var withVars = fc.map(function(f) {
+    var x = ee.Number(f.get(xName));
+    var obj = {x0: 1, x1: x};
+    if (degree >= 2) obj.x2 = x.pow(2);
+    if (degree >= 3) obj.x3 = x.pow(3);
+    if (degree >= 4) obj.x4 = x.pow(4);
+    return f.set(obj);
+  });
+
+  var selectors = ['x0','x1'];
+  if (degree >= 2) selectors.push('x2');
+  if (degree >= 3) selectors.push('x3');
+  if (degree >= 4) selectors.push('x4');
+  selectors.push('sd');
+
+  var reg = withVars.reduceColumns({
+    reducer: ee.Reducer.linearRegression({
+      numX: degree + 1,
+      numY: 1
+    }),
+    selectors: selectors
+  });
+
+  var coeffs = ee.Array(reg.get('coefficients'));
+
+  var predicted = withVars.map(function(f) {
+    var x = ee.Number(f.get(xName));
+    var yhat = ee.Number(0);
+
+    for (var d = 0; d <= degree; d++) {
+      yhat = yhat.add(ee.Number(coeffs.get([d,0])).multiply(x.pow(d)));
+    }
+
+    return f.set('yhat', yhat);
+  });
+
+  return computeR2(predicted, 'sd', 'yhat');
+}
+
+// ----------------------------------
+// 🔹 STATS
+// ----------------------------------
+function computeStats(fc, xName, isOriginal) {
+
+  var pearson = ee.Number(
+    fc.reduceColumns({
+      reducer: ee.Reducer.pearsonsCorrelation(),
+      selectors: [xName,'sd']
+    }).get('correlation')
+  );
+
+  if (isOriginal) {
+    return ee.Dictionary({R: fmt(pearson)});
+  }
+
+  var linear = fc.reduceColumns({
+    reducer: ee.Reducer.linearFit(),
+    selectors: [xName,'sd']
+  });
+
+  var slope = ee.Number(linear.get('scale'));
+  var intercept = ee.Number(linear.get('offset'));
+
+  var pred = fc.map(function(f){
+    var x = ee.Number(f.get(xName));
+    return f.set('yhat', slope.multiply(x).add(intercept));
+  });
+
+  return ee.Dictionary({
+    R: fmt(pearson),
+    R2: fmt(computeR2(pred,'sd','yhat')),
+    poly2: fmt(polyR2(fc,xName,2)),
+    poly3: fmt(polyR2(fc,xName,3)),
+    poly4: fmt(polyR2(fc,xName,4))
+  });
+}
+
+// ----------------------------------
+// 🔹 ANALYSIS
+// ----------------------------------
+function runAnalysis(imgX, name) {
+
+  var combined = prepare(imgX, name);
+
+  var samples = combined.sample({
+    region: imgX.geometry(),
+    scale: imgX.projection().nominalScale(),
+    geometries: false,
+    tileScale: 4,
+    numPixels: 1000000
+  });
+
+  var original = computeStats(samples, name, true);
+
+  var sorted = samples.sort(name, false);
+  var list = sorted.toList(sorted.size());
+
+  function makeBins(size) {
+
+    var nGroups = list.size().divide(size).floor();
+
+    var grouped = ee.FeatureCollection(
+      ee.List.sequence(0, nGroups.subtract(1)).map(function(i) {
+
+        var subset = list.slice(
+          ee.Number(i).multiply(size),
+          ee.Number(i).multiply(size).add(size)
+        );
+
+        var fc = ee.FeatureCollection(subset);
+
+        var xm = fc.reduceColumns(ee.Reducer.mean(), [name]).get('mean');
+        var ym = fc.reduceColumns(ee.Reducer.mean(), ['sd']).get('mean');
+
+        return ee.Feature(null)
+          .set(name, xm)
+          .set('sd', ym);
+      })
+    );
+
+    return {
+      stats: computeStats(grouped, name, false),
+      fc: grouped
+    };
+  }
+
+  return {
+    original: original,
+    bin50: makeBins(50000),
+    bin10: makeBins(10000)
+  };
+}
+
+// ----------------------------------
+// 🔹 UI PANEL
+// ----------------------------------
+var panel = ui.Panel({style:{width:'410px'}});
+ui.root.insert(0,panel);
+
+// Title
+panel.add(ui.Label(
+  'Modelling Human–Environment Relationships in Early Historic\n' +
+  'Wari-Bateshwar: A GIS and Regression-Based Approach',
+  {fontSize:'14px', fontWeight:'bold', whiteSpace:'pre'}
+));
+
+// Selectors
+var datasetSelect = ui.Select({
+  items:['dd','dem','pd','hnd','twi','mxe'],
+  placeholder:'Select dataset'
+});
+panel.add(datasetSelect);
+
+var binSelect = ui.Select({
+  items:['Original','50K bins','10K bins'],
+  placeholder:'Select bin'
+});
+panel.add(binSelect);
+
+var resultPanel = ui.Panel();
+panel.add(resultPanel);
+
+// ----------------------------------
+// 🔹 ABOUT (BOTTOM RIGHT)
+// ----------------------------------
+var aboutContent = ui.Label(
+  'This tool analyzes correlations between environmental\n' +
+  'variables and the Settlements in Early Historic\n' +
+  'archaeological site Wari-Bateshwar using binning and\n' +
+  'regression models. Developed by Milon Bokshi\n' +
+  'and Lamia Islam in 2026',
+  {whiteSpace:'pre', shown:false}
+);
+
+var aboutButton = ui.Button({
+  label:'About',
+  onClick:function(){
+    var shown = aboutContent.style().get('shown');
+    aboutContent.style().set('shown', !shown);
+  }
+});
+
+var aboutContainer = ui.Panel({
+  widgets:[aboutButton],
+  layout: ui.Panel.Layout.flow('horizontal'),
+  style:{stretch:'horizontal', textAlign:'right'}
+});
+
+panel.add(aboutContainer);
+panel.add(aboutContent);
+
+// ----------------------------------
+// 🔹 SHOW RESULTS
+// ----------------------------------
+function showResults(res){
+
+  resultPanel.clear();
+
+  if (!res) {
+    resultPanel.add(ui.Label('No results returned',{color:'red'}));
+    return;
+  }
+
+  resultPanel.add(ui.Label('R: ' + res.R));
+
+  if (res.R2 !== undefined) {
+    resultPanel.add(ui.Label('Linear R²: ' + res.R2));
+    resultPanel.add(ui.Label('Poly R² (deg2): ' + res.poly2));
+    resultPanel.add(ui.Label('Poly R² (deg3): ' + res.poly3));
+    resultPanel.add(ui.Label('Poly R² (deg4): ' + res.poly4));
+  }
+}
+
+// ----------------------------------
+// 🔹 UPDATE
+// ----------------------------------
+function updateResults(){
+
+  resultPanel.clear();
+  resultPanel.add(ui.Label('Processing...', {color:'red'}));
+
+  var name = datasetSelect.getValue();
+  var bin = binSelect.getValue();
+
+  if (!name || !bin) return;
+
+  var imgMap = {dd:dd, dem:dem, pd:pd, hnd:hnd, twi:twi, mxe:mxe};
+
+  var stats = runAnalysis(imgMap[name], name);
+
+  if (bin === 'Original') {
+    ee.Dictionary(stats.original).evaluate(showResults);
+  }
+
+  if (bin === '50K bins') {
+    ee.Dictionary(stats.bin50.stats).evaluate(showResults);
+  }
+
+  if (bin === '10K bins') {
+    ee.Dictionary(stats.bin10.stats).evaluate(function(res){
+      showResults(res);
+
+      var chart = ui.Chart.feature.byFeature(
+        stats.bin10.fc, name, 'sd'
+      )
+      .setChartType('ScatterChart')
+      .setOptions({
+        title: '10K Bin Curve',
+        hAxis: {title: name},
+        vAxis: {title: 'SD'},
+        pointSize: 3,
+        trendlines: {0:{type:'polynomial', degree:3}}
+      });
+
+      resultPanel.add(chart);
+    });
+  }
+}
+
+// Events
+datasetSelect.onChange(updateResults);
+binSelect.onChange(updateResults);
+
+// ----------------------------------
+// 🔹 MAP
+// ----------------------------------
+Map.centerObject(dem,10);
+
+var vis = {min:0,max:1,palette:['blue','green','yellow','red']};
+
+Map.addLayer(dem, vis, 'DEM');
+Map.addLayer(dd, vis, 'DD');
+Map.addLayer(pd, vis, 'PD');
+Map.addLayer(hnd, vis, 'HND');
+Map.addLayer(twi, vis, 'TWI');
+Map.addLayer(mxe, vis, 'MXE');
+
+// SD with 53% opacity
+Map.addLayer(sd, vis, 'SD', true, 0.53);
